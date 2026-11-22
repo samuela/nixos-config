@@ -88,6 +88,29 @@ supported integration's explicit device IP first; determine the actual network
 and integration requirements before adding narrowly scoped firewall rules.
 No USB coordinator, Matter server, or speculative hardware setup is included.
 
+### Editing UI files as hass (luminous-lemon only)
+
+After the user runs `sudo ./rebuild.sh switch --option builders ''`, `skainswo`
+can run arbitrary commands without a password **as `hass`, not root**. This
+explicitly trusts the account with **all HA state and credentials**, not just
+these UI-managed files; no group membership, ACL watcher, mode or umask changes
+are needed. For example:
+
+```sh
+sudo -u hass /run/current-system/sw/bin/nano /var/lib/hass/automations.yaml
+```
+
+`/var/lib/hass/scripts.yaml` and `/var/lib/hass/scenes.yaml` are also UI-managed;
+the UI may overwrite concurrent edits. Household schedules remain outside Nix.
+Root access has a separate, exact passwordless restart grant:
+
+```sh
+sudo /run/current-system/sw/bin/systemctl restart home-assistant.service
+```
+
+Other existing administrator privileges are unchanged. These permissions are
+not active until the user switches; no activation or device actions were performed.
+
 ### Publish the ha Service (one-time admin setup)
 
 Follow [Tailscale Services](https://tailscale.com/docs/features/tailscale-services).

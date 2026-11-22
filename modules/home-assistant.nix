@@ -77,6 +77,30 @@ in
     "f ${stateDir}/scenes.yaml 0600 hass hass - []"
   ];
 
+  # Trust skainswo as the HA account without broadening root command access.
+  security.sudo.extraRules = [
+    {
+      users = [ "skainswo" ];
+      runAs = "hass";
+      commands = [
+        {
+          command = "ALL";
+          options = [ "NOPASSWD" ];
+        }
+      ];
+    }
+    {
+      users = [ "skainswo" ];
+      runAs = "root";
+      commands = [
+        {
+          command = "/run/current-system/sw/bin/systemctl restart home-assistant.service";
+          options = [ "NOPASSWD" ];
+        }
+      ];
+    }
+  ];
+
   # Back up HA-created archives, NOT a live SQLite database or runtime .storage.
   # Archive creation/scheduling and recovery-key custody require UI onboarding.
   services.restic.backups.${config.networking.hostName}.paths =

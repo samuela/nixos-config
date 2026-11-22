@@ -16,6 +16,30 @@ let
   c = luminous.config;
   ha = c.services.home-assistant;
   publication = c.systemd.services.home-assistant-tailscale;
+  hassRule = {
+    users = [ "skainswo" ];
+    groups = [ ];
+    host = "ALL";
+    runAs = "hass";
+    commands = [
+      {
+        command = "ALL";
+        options = [ "NOPASSWD" ];
+      }
+    ];
+  };
+  restartRule = {
+    users = [ "skainswo" ];
+    groups = [ ];
+    host = "ALL";
+    runAs = "root";
+    commands = [
+      {
+        command = "/run/current-system/sw/bin/systemctl restart home-assistant.service";
+        options = [ "NOPASSWD" ];
+      }
+    ];
+  };
   other = tropical.config;
   backup = c.services.restic.backups.luminous-lemon;
   baseline =
@@ -28,6 +52,16 @@ assert ha.enable;
 assert !other.services.home-assistant.enable;
 assert !(other.systemd.services ? home-assistant);
 assert !(other.systemd.services ? home-assistant-tailscale);
+assert c.users.users.skainswo.extraGroups == baseline.users.users.skainswo.extraGroups;
+assert !(builtins.elem "hass" c.users.users.skainswo.extraGroups);
+assert
+  c.security.sudo.extraRules == baseline.security.sudo.extraRules
+  ++ [
+    hassRule
+    restartRule
+  ];
+assert !(builtins.elem hassRule other.security.sudo.extraRules);
+assert !(builtins.elem restartRule other.security.sudo.extraRules);
 assert !(c.systemd.services ? go-links);
 assert publication.wantedBy == [ "multi-user.target" ];
 assert publication.requiredBy == [ ];
@@ -187,6 +221,8 @@ pkgs.runCommand "home-assistant-config-check"
     nativeBuildInputs = [ python ];
     configuration = c.environment.etc."home-assistant/configuration.yaml".source;
     publicationCommand = publication.serviceConfig.ExecStart;
+    sudoers = c.environment.etc.sudoers.source;
+    otherSudoers = other.environment.etc.sudoers.source;
   }
   ''
     python - <<'PY'
@@ -214,5 +250,21 @@ pkgs.runCommand "home-assistant-config-check"
     print("Host scope, components, persistence, firewall, archives and loopback proxy YAML checked")
     PY
     python ${./test_home_assistant_tailscale.py}
+    python - <<'PY'
+    import os
+    from pathlib import Path
+    sudoers = Path(os.environ["sudoers"]).read_text()
+    grants = [" ".join(line.split()) for line in sudoers.splitlines() if "NOPASSWD" in line and not line.lstrip().startswith("#")]
+    assert grants == [
+        "skainswo ALL=(hass) NOPASSWD: ALL",
+        "skainswo ALL=(root) NOPASSWD: /run/current-system/sw/bin/systemctl restart home-assistant.service",
+    ], grants
+    other_sudoers = Path(os.environ["otherSudoers"]).read_text()
+    assert "ALL=(hass)" not in other_sudoers
+    assert "/run/current-system/sw/bin/systemctl restart home-assistant.service" not in other_sudoers
+    print("Host-only sudo: arbitrary commands as hass; root limited to exact HA restart grant")
+    PY
+    ${pkgs.sudo}/bin/visudo -cf "$sudoers"
+    ${pkgs.sudo}/bin/visudo -cf "$otherSudoers"
     touch "$out"
   ''
