@@ -67,6 +67,14 @@ in
     8123
   ];
 
+  # TP-Link devices answer tplink's discovery broadcast from UDP 9999 (20002 on
+  # newer models). Conntrack can't tie a reply to a broadcast, so the firewall
+  # dropped them and HA kept polling a re-plugged device's old DHCP address;
+  # accepting them lets HA follow the device to its new one.
+  networking.firewall.extraCommands = ''
+    iptables -A nixos-fw -p udp -m multiport --sports 9999,20002 -j nixos-fw-accept
+  '';
+
   # Seed only missing files, never overwrite UI edits. Create the archive path
   # before restic can run, including before Home Assistant's first startup.
   systemd.tmpfiles.rules = [
