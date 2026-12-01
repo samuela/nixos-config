@@ -24,6 +24,7 @@ in
       "tplink"
       "yeelight"
       "homekit_controller"
+      "androidtv_remote" # The Google TV, paired with a PIN it shows.
     ];
     customComponents = [ (pkgs.callPackage ../nix/dreame-vacuum.nix { }) ];
     # Accounts, integration credentials and dashboards live in runtime .storage,
