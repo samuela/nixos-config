@@ -579,20 +579,53 @@ These repair the parser defect but have not prevented the handshake stalls.
 The separate firmware comparison above remains unchanged; power-saving and
 regulatory-refresh policy stay fixed.
 
+### Targeted MT7922 missing-M3 fix
+
+The diagnostic kernel now includes upstream
+[`6f591a4bb5d9`](https://github.com/torvalds/linux/commit/6f591a4bb5d9a6a4a28f3f2fd77f394ddbcc4e05),
+“keep the join ROC until the station is authorized.” This is an 18-line driver
+backport fetched by immutable commit URL and pinned hash, not a kernel-version,
+firmware, AP or general power-management change. It leaves the TTM/CLC fixes,
+LLVM, KASAN and lockdep configuration intact.
+
+The old driver aborts its join channel reservation immediately after successful
+association, before the four-way handshake finishes. The fix retains it until
+station authorization, disassociation, removal, or the existing timer expires.
+Upstream reports the same MT7922 PCIe signature: M2 acknowledged, missing M3,
+reason 15. Its controlled test reported 34 failures in 73 unpatched association
+attempts versus zero in 40 patched attempts. That was WPA3 on another AP;
+**our WPA2/resume case is a fix candidate, not yet a demonstrated cure**.
+
+`tests/mt7921-join-roc.nix` applies the patch to the selected 7.2.8 source with
+zero fuzz, checks 33 actual-C branch/sequence cases (including an unpatched
+negative control), and verifies byte-identical reversal and unchanged diagnostics,
+firmware selection and NetworkManager version. These are not radio tests.
+
 Apply kernel changes with the rebuild command above, then **reboot to load the
 new kernel**. Merely switching configurations does not change the running kernel.
+Stop the optional host tracer before that reboot so it can restore its logging
+lease cleanly. Its build-identity gate must be regenerated for the patched
+modules; do not bypass the gate or assume the old tracer will restart after boot.
+The separate Mac air recorder is unaffected.
+
+Use normal laptop operation for validation, not a forced reconnect campaign.
+One successful connection after reboot is not sufficient evidence of a fix.
+A recurrence of the same missing-M3 signature means the patch is not sufficient.
+The previous boot generation remains a rollback option. End any temporary
+power-policy experiment explicitly before comparison with the normal baseline.
 
 Configuration and upstream-source regression checks (from the repo):
 
 ```sh
 nix-shell -p nix --run '
   nix-instantiate --eval --strict tests/hibernation.nix &&
-  nix-build tests/mt7921-clc.nix --no-out-link --option builders ""
+  nix-build tests/mt7921-clc.nix --no-out-link --option builders "" &&
+  nix-build tests/mt7921-join-roc.nix --no-out-link --option builders ""
 '
 ```
 
-The MT7921 test checks the pinned kernel source; it does not compile the kernel
-or test Wi-Fi hardware.
+The MT7921 checks inspect the pinned kernel source and compile an isolated C
+branch harness; they do not build a bootable kernel or test Wi-Fi hardware.
 
 ## Deploy
 
