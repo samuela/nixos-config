@@ -3,6 +3,13 @@
 { config, pkgs, ... }:
 
 let
+  # Require hybrid post-quantum key exchange in native OpenSSH, in both directions.
+  pqKexAlgorithms = [
+    "mlkem768x25519-sha256"
+    "sntrup761x25519-sha512"
+    "sntrup761x25519-sha512@openssh.com"
+  ];
+
   # Official Jujutsu flake, pinned to the v0.44.0 release commit.
   jujutsuFlake = builtins.getFlake "github:jj-vcs/jj/af45d57de7163cc5f17f3df178a31577e4951ea3";
   jujutsuPackage =
@@ -304,6 +311,8 @@ in
   # Power management
   powerManagement.enable = true;
   services.upower.enable = true; # needed for noctalia battery widget
+
+  programs.ssh.kexAlgorithms = pqKexAlgorithms;
 
   # nixbuild.net (ad hoc remote builder only -- not a default builder; see below)
   programs.ssh.extraConfig = ''
@@ -846,6 +855,7 @@ in
   services.openssh = {
     enable = true;
     settings = {
+      KexAlgorithms = pqKexAlgorithms;
       PasswordAuthentication = false;
       KbdInteractiveAuthentication = false;
       PermitRootLogin = "no";
