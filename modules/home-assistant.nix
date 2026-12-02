@@ -17,11 +17,19 @@ in
     # androidtv_remote kept the TV on its stale address after a DHCP change:
     # zeroconf still listed the cached old address next to the new one. Follow
     # the TV once its pairing certificate's MAC proves the new address is it.
+    # https://github.com/home-assistant/core/pull/195935 (draft); remove once a
+    # release includes it. Its tests target dev, so only the fix is applied.
     # Keep the module default's doInstallCheck = false; Core's own suite
     # doesn't cover the one integration this patch touches.
     package = pkgs.home-assistant.overrideAttrs (old: {
       doInstallCheck = false;
-      patches = old.patches ++ [ ../nix/patches/home-assistant-androidtv-remote-moved-host.patch ];
+      patches = old.patches ++ [
+        (pkgs.fetchpatch {
+          url = "https://github.com/home-assistant/core/commit/3e6d591d2489d260ef4475beea66ae3260cd3a0e.patch";
+          hash = "sha256-P8FxPOso1t+4cvmoqma7TFQdQzOQqUpZ9lbnKT3ghy8=";
+          includes = [ "homeassistant/components/androidtv_remote/config_flow.py" ];
+        })
+      ];
     });
     # Keep the frontend private to the tailnet; no blanket LAN/public opening.
     openFirewall = false;
