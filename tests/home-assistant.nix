@@ -95,6 +95,7 @@ assert
     "tplink"
     "yeelight"
     "homekit_controller"
+    "androidtv_remote"
   ];
 assert lib.all (
   component: builtins.elem component ha.package.availableComponents

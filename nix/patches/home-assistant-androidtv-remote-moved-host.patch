@@ -1,0 +1,174 @@
+androidtv_remote: follow a device to its new IP address
+
+When an Android TV gets a new DHCP address, python-zeroconf fires an update
+as soon as the new A record arrives, while the old A record is still cached
+(for the 1 s cache-flush grace period, or its full TTL). The discovery info
+then lists both addresses, and the zeroconf step's guard against invalid
+multi-address messages (#128819) keeps the stale configured host. No later
+update fires for the old record expiring, so the entry stays on the dead
+address until Home Assistant restarts.
+
+Only keep the configured host if the device at the newly announced address
+is not this device, checked via the MAC in its pairing certificate (the same
+check the user step uses).
+
+diff --git a/homeassistant/components/androidtv_remote/config_flow.py b/homeassistant/components/androidtv_remote/config_flow.py
+index 5fde8b2..1e2edde 100644
+--- a/homeassistant/components/androidtv_remote/config_flow.py
++++ b/homeassistant/components/androidtv_remote/config_flow.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++from asyncio import timeout
+ from collections.abc import Mapping
+ import logging
+ from typing import Any
+@@ -176,7 +177,9 @@ class AndroidTVRemoteConfigFlow(ConfigFlow, domain=DOMAIN):
+         # Sometimes, devices send an invalid zeroconf message with multiple addresses
+         # and one of them, which could end up being in discovery_info.host, is from a
+         # different device. If any of the discovery_info.ip_addresses matches the
+-        # existing host, don't update the host.
++        # existing host, don't update the host, unless the device at the new host
++        # is this device: when a device gets a new IP address, its old address is
++        # usually still cached, so it is listed next to the new one.
+         if (
+             existing_config_entry
+             # Ignored entries don't have host
+@@ -184,11 +187,13 @@ class AndroidTVRemoteConfigFlow(ConfigFlow, domain=DOMAIN):
+             and len(discovery_info.ip_addresses) > 1
+         ):
+             existing_host = existing_config_entry.data[CONF_HOST]
+-            if existing_host != self.host:
+-                if existing_host in [
+-                    str(ip_address) for ip_address in discovery_info.ip_addresses
+-                ]:
+-                    self.host = existing_host
++            if (
++                existing_host != self.host
++                and existing_host
++                in [str(ip_address) for ip_address in discovery_info.ip_addresses]
++                and not await self._async_is_same_device(self.host)
++            ):
++                self.host = existing_host
+         self._abort_if_unique_id_configured(
+             updates={CONF_HOST: self.host, CONF_NAME: self.name}
+         )
+@@ -196,6 +201,17 @@ class AndroidTVRemoteConfigFlow(ConfigFlow, domain=DOMAIN):
+         self.context.update({"title_placeholders": {CONF_NAME: self.name}})
+         return await self.async_step_zeroconf_confirm()
+ 
++    async def _async_is_same_device(self, host: str) -> bool:
++        """Return whether the Android TV at host has this flow's MAC address."""
++        api = create_api(self.hass, host, enable_ime=False)
++        await api.async_generate_cert_if_missing()
++        try:
++            async with timeout(5.0):
++                _, mac = await api.async_get_name_and_mac()
++        except CannotConnect, TimeoutError:
++            return False
++        return format_mac(mac) == self.unique_id
++
+     async def async_step_zeroconf_confirm(
+         self, user_input: dict[str, Any] | None = None
+     ) -> ConfigFlowResult:
+diff --git a/tests/components/androidtv_remote/test_config_flow.py b/tests/components/androidtv_remote/test_config_flow.py
+index efb19e9..b3e384c 100644
+--- a/tests/components/androidtv_remote/test_config_flow.py
++++ b/tests/components/androidtv_remote/test_config_flow.py
+@@ -4,6 +4,7 @@ from ipaddress import ip_address
+ from unittest.mock import AsyncMock, MagicMock
+ 
+ from androidtvremote2 import CannotConnect, ConnectionClosed, InvalidAuth
++import pytest
+ 
+ from homeassistant import config_entries
+ from homeassistant.components.androidtv_remote.config_flow import (
+@@ -870,13 +871,23 @@ async def test_zeroconf_flow_abort_if_mac_is_missing(
+     assert result["reason"] == "cannot_connect"
+ 
+ 
++@pytest.mark.parametrize(
++    "get_name_and_mac",
++    [
++        AsyncMock(return_value=("Other Android TV", "AA:BB:CC:DD:EE:FF")),
++        AsyncMock(side_effect=CannotConnect()),
++    ],
++)
+ async def test_zeroconf_flow_already_configured_zeroconf_has_multiple_invalid_ip_addresses(
+     hass: HomeAssistant,
+     mock_setup_entry: AsyncMock,
+     mock_unload_entry: AsyncMock,
+     mock_api: MagicMock,
++    get_name_and_mac: AsyncMock,
+ ) -> None:
+     """Test we abort the zeroconf flow if already configured and zeroconf has invalid ip addresses."""
++    mock_api.async_generate_cert_if_missing = AsyncMock(return_value=True)
++    mock_api.async_get_name_and_mac = get_name_and_mac
+     host = "1.2.3.4"
+     name = "My Android TV"
+     mac = "1A:2B:3C:4D:5E:6F"
+@@ -921,6 +932,63 @@ async def test_zeroconf_flow_already_configured_zeroconf_has_multiple_invalid_ip
+     }
+     assert len(mock_unload_entry.mock_calls) == 0
+     assert len(mock_setup_entry.mock_calls) == 0
++    get_name_and_mac.assert_awaited_once()
++
++
++async def test_zeroconf_flow_already_configured_host_changed_old_ip_address_cached(
++    hass: HomeAssistant,
++    mock_setup_entry: AsyncMock,
++    mock_unload_entry: AsyncMock,
++    mock_api: MagicMock,
++) -> None:
++    """Test we update the host if zeroconf still lists the old one of the same device."""
++    host = "1.2.3.5"
++    host_existing = "1.2.3.4"
++    name = "My Android TV"
++    mac = "1A:2B:3C:4D:5E:6F"
++    unique_id = "1a:2b:3c:4d:5e:6f"
++    mock_api.async_generate_cert_if_missing = AsyncMock(return_value=True)
++    mock_api.async_get_name_and_mac = AsyncMock(return_value=(name, mac))
++
++    mock_config_entry = MockConfigEntry(
++        title=name,
++        domain=DOMAIN,
++        data={
++            "host": host_existing,
++            "name": name,
++            "mac": mac,
++        },
++        unique_id=unique_id,
++    )
++    mock_config_entry.add_to_hass(hass)
++
++    await hass.config_entries.async_setup(mock_config_entry.entry_id)
++
++    result = await hass.config_entries.flow.async_init(
++        DOMAIN,
++        context={"source": config_entries.SOURCE_ZEROCONF},
++        data=ZeroconfServiceInfo(
++            ip_address=ip_address(host),
++            ip_addresses=[ip_address(host), ip_address(host_existing)],
++            port=6466,
++            hostname=host,
++            type="mock_type",
++            name=name + "._androidtvremote2._tcp.local.",
++            properties={"bt": mac},
++        ),
++    )
++    assert result["type"] is FlowResultType.ABORT
++    assert result["reason"] == "already_configured"
++
++    await hass.async_block_till_done()
++    assert mock_config_entry.data == {
++        "host": host,
++        "name": name,
++        "mac": mac,
++    }
++    mock_api.async_get_name_and_mac.assert_awaited_once()
++    assert len(mock_unload_entry.mock_calls) == 1
++    assert len(mock_setup_entry.mock_calls) == 2
+ 
+ 
+ async def test_reauth_flow_success(
