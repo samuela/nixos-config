@@ -203,8 +203,9 @@ assert lib.all
   [
     "tailscaled"
     "tailscaled-set"
-    "opencode-web"
   ];
+assert !(c.systemd.services ? opencode-web);
+assert !(builtins.elem 3535 c.networking.firewall.allowedTCPPorts);
 assert
   lib.sort builtins.lessThan backup.paths == lib.sort builtins.lessThan (
     baseline.services.restic.backups.luminous-lemon.paths ++ [ "/var/lib/hass/backups" ]
