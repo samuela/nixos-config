@@ -85,6 +85,12 @@ let
     config.allowUnfree = true;
   };
 
+  # Signal Desktop releases expire; update it independently of the shared unstable pin.
+  signal-pkgs = import (builtins.fetchTarball {
+    url = "https://github.com/NixOS/nixpkgs/archive/478c8314389ef60a6286b825d8ab363ab62f73bd.tar.gz";
+    sha256 = "sha256-5srci57zsJ5GoJXaLjCpxTUI/D8FJTt+uDCcC4gMcC0=";
+  }) { inherit (pkgs.stdenv.hostPlatform) system; };
+
   # Tracking nixpkgs master for Claude Code only. Last updated 2026-10-19.
   # Claude Code cuts releases several times a week, so it carries its own pin
   # and the shared unstable package set stays where it is.
@@ -533,7 +539,7 @@ in
         kdePackages.okular
         pkg-config # many rust libs require having `pkg-config`
         rustup
-        unstable-pkgs.signal-desktop
+        signal-pkgs.signal-desktop
         spotify # doesn't seem to work?
         swaybg # used in spawn-at-startup by niri config
         swayosd # used in keyboard bindings in niri config. for some reason services.swayosd doesn't add it to PATH
