@@ -393,7 +393,10 @@ in
 
   virtualisation.docker.enable = true;
 
-  services.tailscale.enable = true;
+  services.tailscale = {
+    enable = true;
+    package = pkgs.callPackage ../nix/tailscale.nix { };
+  };
   services.resolved = {
     enable = true; # https://github.com/tailscale/tailscale/issues/4254
     settings.Resolve = {
