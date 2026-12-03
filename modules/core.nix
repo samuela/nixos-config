@@ -620,21 +620,22 @@ in
 
       programs.noctalia = {
         enable = true;
-        # Retry transient fprintd authorization denials while the session is
-        # becoming active after resume (noctalia-dev/noctalia#3602).
-        # https://github.com/noctalia-dev/noctalia/pull/4365
-        # Retain the runtime backport: v5.4.1 still lacks this unmerged fix.
-        # Remove once the pinned release includes it.
-        package = noctalia.package.overrideAttrs (old: {
+        # Runtime-only backport of https://github.com/noctalia-dev/noctalia/pull/4365.
+        # Wait for an active session before claiming the reader and retry transient
+        # denials. Remove both patches once the pinned release includes the fix.
+        package = let
+          fingerprintPatch = rev: hash: pkgs.fetchpatch2 {
+            url = "https://github.com/noctalia-dev/noctalia/commit/${rev}.patch";
+            inherit hash;
+            includes = [
+              "src/auth/fingerprint_authenticator.cpp"
+              "src/auth/fingerprint_authenticator.h"
+            ];
+          };
+        in noctalia.package.overrideAttrs (old: {
           patches = (old.patches or [ ]) ++ [
-            (pkgs.fetchpatch {
-              url = "https://github.com/noctalia-dev/noctalia/commit/9a84476906165208286399a85fe62d802d47da1a.patch";
-              hash = "sha256-s7ukWiCOOJO3IfZkGaStQ1cul3mxm/+Fk6+hKHxD8Kk=";
-              includes = [
-                "src/auth/fingerprint_authenticator.cpp"
-                "src/auth/fingerprint_authenticator.h"
-              ];
-            })
+            (fingerprintPatch "9a84476906165208286399a85fe62d802d47da1a" "sha256-WRlFTZz66eGEndLifkUUBmiOrQHeJIS/qhEzMquLqcg=")
+            (fingerprintPatch "318760bcb00c6b555f9987adab0b7f68815fe52c" "sha256-IP9FxaRmk2WwHGe8kypHdad61zIv1jLD7piAUYyBHLM=")
           ];
         });
         systemd.enable = true;
