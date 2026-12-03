@@ -395,7 +395,16 @@ in
 
   services.tailscale = {
     enable = true;
-    package = pkgs.callPackage ../nix/tailscale.nix { };
+    # https://github.com/NixOS/nixpkgs/pull/596873
+    # Drop this package-only pin once the system pin includes Tailscale >= 1.106.3.
+    package = (import (builtins.fetchTarball {
+      url = "https://github.com/samuela/nixpkgs/archive/39ed3f560f09ea292ebab16e447c5d3b4ff3b8f5.tar.gz";
+      sha256 = "01mn7gy51z1bn5m3gm4k2fmzi9bl0gq33d71bbprbmw4mzrvwdfc";
+    }) {
+      inherit (pkgs.stdenv.hostPlatform) system;
+      config = { };
+      overlays = [ ];
+    }).tailscale;
   };
   services.resolved = {
     enable = true; # https://github.com/tailscale/tailscale/issues/4254
