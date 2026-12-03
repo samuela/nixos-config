@@ -85,8 +85,8 @@ let
     config.allowUnfree = true;
   };
 
-  # Signal Desktop releases expire; update it independently of the shared unstable pin.
-  signal-pkgs = import (builtins.fetchTarball {
+  # Newer Signal Desktop and OpenSSH (stable hybrid signatures in 10.6+).
+  signal-and-ssh-pkgs = import (builtins.fetchTarball {
     url = "https://github.com/NixOS/nixpkgs/archive/478c8314389ef60a6286b825d8ab363ab62f73bd.tar.gz";
     sha256 = "sha256-5srci57zsJ5GoJXaLjCpxTUI/D8FJTt+uDCcC4gMcC0=";
   }) { inherit (pkgs.stdenv.hostPlatform) system; };
@@ -318,6 +318,8 @@ in
   powerManagement.enable = true;
   services.upower.enable = true; # needed for noctalia battery widget
 
+  # services.openssh.package defaults to this same client package.
+  programs.ssh.package = signal-and-ssh-pkgs.openssh;
   programs.ssh.kexAlgorithms = pqKexAlgorithms;
 
   # nixbuild.net (ad hoc remote builder only -- not a default builder; see below)
@@ -551,7 +553,7 @@ in
         kdePackages.okular
         pkg-config # many rust libs require having `pkg-config`
         rustup
-        signal-pkgs.signal-desktop
+        signal-and-ssh-pkgs.signal-desktop
         spotify # doesn't seem to work?
         swaybg # used in spawn-at-startup by niri config
         swayosd # used in keyboard bindings in niri config. for some reason services.swayosd doesn't add it to PATH
@@ -873,6 +875,13 @@ in
   # Enable the OpenSSH daemon.
   services.openssh = {
     enable = true;
+    # Generate a separate hybrid key locally on each host. Keep existing host
+    # identities available until clients have verified and pinned the new key.
+    hostKeys = [
+      { type = "mldsa44-ed25519"; path = "/etc/ssh/ssh_host_mldsa44_ed25519_key"; }
+      { type = "rsa"; bits = 4096; path = "/etc/ssh/ssh_host_rsa_key"; }
+      { type = "ed25519"; path = "/etc/ssh/ssh_host_ed25519_key"; }
+    ];
     settings = {
       KexAlgorithms = pqKexAlgorithms;
       PasswordAuthentication = false;
