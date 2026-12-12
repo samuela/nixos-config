@@ -104,6 +104,14 @@ in
 
   networking.hostName = "tropical-turnip";
 
+  # Daemon-side companion to the lock-screen patches in modules/core.nix.
+  # Pin the opt-in recipe from https://github.com/noctalia-dev/noctalia/pull/4365;
+  # remove when our fprintd honors the caller's interactive-auth flag itself.
+  services.fprintd.package = pkgs.callPackage (builtins.fetchurl {
+    url = "https://raw.githubusercontent.com/samuela/noctalia/cb9848eb174bbae25dea897d52529feeb7f15638/nix/fprintd-1.94.5.nix";
+    sha256 = "sha256-uNM9YGMJCcXfTm04uPkusAPQ6Ao99cuYrSDRVTj+Ihc=";
+  }) { };
+
   # Use latest kernel for amdgpu/RDNA 3 MES fixes (6.12 had recurring GPU resets)
   boot.kernelPackages = pkgs.linuxPackages_7_2;
 
