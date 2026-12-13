@@ -612,6 +612,14 @@ in
       programs.eza.enableZshIntegration = true;
       programs.firefox = {
         enable = true;
+        # Use Firefox 162 from nixos-26.05 for the AMD map OOM fix (Mozilla
+        # bug 2076013). Prefer the system package once its pin catches up.
+        package = if pkgs.lib.versionOlder pkgs.firefox.version "162.0" then
+          (import (builtins.fetchTarball {
+            url = "https://github.com/NixOS/nixpkgs/archive/d80303f81960ce9fb2a936d5346dc2d84b847b6f.tar.gz";
+            sha256 = "0szvswr9q98a1ia1nsjb7jwxlh6bq5r05qc2x9mvjx6hp8swm9x8";
+          }) { inherit (pkgs.stdenv.hostPlatform) system; }).firefox
+        else pkgs.firefox;
         # Keep the legacy path; migrating would require moving ~/.mozilla/firefox.
         configPath = ".mozilla/firefox";
         # Use the fixed `default` path (not a host-specific random name like
