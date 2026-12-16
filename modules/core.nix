@@ -103,10 +103,10 @@ let
     config.allowUnfree = true;
   };
 
-  # Pin Pi 1.5.2 independently of the system and other tools' package sets.
+  # Pin Pi 1.10.0 independently of the system and other tools' package sets.
   pi-nixpkgs-src = builtins.fetchTarball {
-    url = "https://github.com/NixOS/nixpkgs/archive/b228aa104775ac4523346922555bf92eae1f8990.tar.gz";
-    sha256 = "0zjqlb8bhh8q2zif3a6qnq21b5sh58i632j88i9b98rk2dnp7v3c";
+    url = "https://github.com/NixOS/nixpkgs/archive/0e38b80e89954d74990f056730ca713b6d95cdd6.tar.gz";
+    sha256 = "sha256-9v7b6pvlx1WyNgmmyRbquy/NZUev21epOQBK3x6jFUM=";
   };
   pi-pkgs = import pi-nixpkgs-src {
     inherit (pkgs.stdenv.hostPlatform) system;
