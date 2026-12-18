@@ -1,0 +1,545 @@
+--- a/packages/agent/src/agent.ts
++++ b/packages/agent/src/agent.ts
+@@ -152,6 +152,7 @@
+ 
+ interface QueueExitSubscription {
+ 	onExit?: QueueExitObserver;
++	recordExit?: (exit: QueueExit) => void;
+ 	exit?: QueueExit;
+ }
+ 
+@@ -165,14 +166,19 @@
+ 		this.mode = mode;
+ 	}
+ 
+-	enqueue(message: AgentMessage, onExit?: QueueExitObserver): (() => QueueExit | undefined) | undefined {
++	enqueue(
++		message: AgentMessage,
++		onExit?: QueueExitObserver,
++		recordExit?: (exit: QueueExit) => void,
++	): (() => QueueExit | undefined) | undefined {
+ 		const length = this.messages.push(message);
+ 		if (!onExit) return;
+-		const subscription: QueueExitSubscription = { onExit };
++		const subscription: QueueExitSubscription = { onExit, recordExit };
+ 		this.exitSubscriptions ??= [];
+ 		this.exitSubscriptions[length - 1] = subscription;
+ 		return () => {
+ 			subscription.onExit = undefined;
++			subscription.recordExit = undefined;
+ 			return subscription.exit;
+ 		};
+ 	}
+@@ -206,6 +212,14 @@
+ 			const subscription = subscriptions[index];
+ 			if (!subscription?.onExit) continue;
+ 			subscription.exit = exit;
++			// The paired session checks mutable payload evidence at the native exit, without invoking extensions here.
++			const recordExit = subscription.recordExit;
++			subscription.recordExit = undefined;
++			try {
++				recordExit?.(exit);
++			} catch {
++				// Evidence capture cannot interrupt the queue operation.
++			}
+ 			// Let continue() reserve its run before observers can call back into the agent.
+ 			// This microtask still precedes the loop's awaited message lifecycle events.
+ 			void Promise.resolve()
+@@ -353,8 +367,12 @@
+ 	followUp(message: AgentMessage, onExit: QueueExitObserver): () => QueueExit | undefined;
+ 	/** Queue a message to run only after the agent would otherwise stop. */
+ 	followUp(message: AgentMessage): void;
+-	followUp(message: AgentMessage, onExit?: QueueExitObserver): (() => QueueExit | undefined) | undefined {
+-		return this.followUpQueue.enqueue(message, onExit);
++	followUp(
++		message: AgentMessage,
++		onExit?: QueueExitObserver,
++		recordExit?: (exit: QueueExit) => void,
++	): (() => QueueExit | undefined) | undefined {
++		return this.followUpQueue.enqueue(message, onExit, recordExit);
+ 	}
+ 
+ 	/** Remove all queued steering messages. */
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -118,6 +118,7 @@
+ 	wrapRegisteredTools,
+ } from "./extensions/index.ts";
+ import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
++import type { AllegraQueueObservationState, AllegraQueueObserver } from "./extensions/types.ts";
+ import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
+ import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
+ import { ModelRegistry } from "./model-registry.ts";
+@@ -343,10 +344,31 @@
+ 	preflightResult?: (disposition: PromptDisposition) => void;
+ }
+ 
++type AllegraQueuePayload = Array<["text", string] | ["image", string, string]>;
++
+ interface FollowUpSubmission {
+ 	phase: "preflight" | "queued" | "in_run";
+ 	message?: UserMessage;
+ 	detachFromQueue?: () => QueueExit | undefined;
++	onSubmissionStatus?: SendUserMessageOptions["onSubmissionStatus"];
++	allegraObserver?: { notify: AllegraQueueObserver; expected?: AllegraQueuePayload };
++}
++
++// Extensions can mutate the native blocks in place. Snapshot values, not their references.
++function allegraQueuePayload(content: unknown): AllegraQueuePayload | undefined {
++	try {
++		if (!Array.isArray(content)) return;
++		const parts: AllegraQueuePayload = [];
++		for (const part of content) {
++			if (part.type === "text" && typeof part.text === "string") parts.push([part.type, part.text]);
++			else if (part.type === "image" && typeof part.mimeType === "string" && typeof part.data === "string") {
++				parts.push([part.type, part.mimeType, part.data]);
++			} else return;
++		}
++		return parts;
++	} catch {
++		// Unfamiliar content cannot establish exact evidence.
++	}
+ }
+ 
+ /** Options for model/thinking mutations. */
+@@ -458,8 +480,9 @@
+ 	private _steeringMessages: string[] = [];
+ 	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
+ 	private _followUpMessages: string[] = [];
+-	private _followUpSubmissions?: Map<FollowUpSubmission, NonNullable<SendUserMessageOptions["onSubmissionStatus"]>>;
++	private _followUpSubmissions?: Set<FollowUpSubmission>;
+ 	private _followUpSubmissionsByMessage?: WeakMap<AgentMessage, FollowUpSubmission>;
++	private _allegraQueueDisposed = false;
+ 	/** Queued user messages whose images are normalized when they are delivered. */
+ 	private _queuedMessagesWithImages = new WeakSet<AgentMessage>();
+ 	/** Messages queued to be included with the next user prompt as context ("asides"). */
+@@ -1245,7 +1268,7 @@
+ 			// so they get the same resize as idle prompts with the current model's limits (#11738).
+ 			if (this._queuedMessagesWithImages.has(event.message)) {
+ 				this._queuedMessagesWithImages.delete(event.message);
+-				await this._normalizeQueuedMessageImages(event.message);
++				await this._normalizeQueuedMessageImages(event.message, submission);
+ 			}
+ 		}
+ 
+@@ -1455,10 +1478,12 @@
+ 			};
+ 			const replacement = await this._extensionRunner.emitMessageEnd(extensionEvent);
+ 			if (replacement) {
++				const submission = this._followUpSubmissionsByMessage?.get(event.message);
+ 				if (replacement !== event.message) {
+-					this._notifyFollowUpSubmission(this._followUpSubmissionsByMessage?.get(event.message), {
+-						kind: "unknown",
+-					});
++					this._notifyFollowUpSubmission(submission, { kind: "unknown" });
++				} else {
++					// V1 also vetoes an explicit replacement with the original object.
++					this._notifyAllegraQueueObserver(submission, "unknown");
+ 				}
+ 				// Untyped extension handlers can return messages with null/missing content;
+ 				// normalize so it never enters agent state or session history.
+@@ -1532,6 +1557,7 @@
+ 	 * Call this when completely done with the session.
+ 	 */
+ 	dispose(): void {
++		this._allegraQueueDisposed = true;
+ 		this._endFollowUpObservations();
+ 		try {
+ 			this.abortRetry();
+@@ -2081,7 +2107,7 @@
+ 
+ 	private async _settleRun(): Promise<void> {
+ 		// Selected messages won't be queued again. End their observations even if the final flush fails.
+-		for (const submission of this._followUpSubmissions?.keys() ?? []) {
++		for (const submission of this._followUpSubmissions ?? []) {
+ 			if (submission.phase === "in_run") this._notifyFollowUpSubmission(submission, { kind: "unknown" });
+ 		}
+ 		try {
+@@ -2132,7 +2158,9 @@
+ 		} else {
+ 			// Normalize images after before_agent_start so extension-driven model selection
+ 			// determines the resize profile used for the request and history.
++			this._checkAllegraQueueInput(submission, trigger.prompt, trigger.images);
+ 			const normalized = await this._normalizePromptImages(trigger.images);
++			this._checkAllegraQueueInput(submission, trigger.prompt, trigger.images);
+ 			const text =
+ 				normalized.hints.length > 0 ? `${trigger.prompt}\n\n${normalized.hints.join("\n")}` : trigger.prompt;
+ 			const message: UserMessage = {
+@@ -2140,6 +2168,7 @@
+ 				content: [{ type: "text", text }, ...normalized.images],
+ 				timestamp: Date.now(),
+ 			};
++			if (submission?.allegraObserver) submission.allegraObserver.expected = allegraQueuePayload(message.content);
+ 			this._trackFollowUpMessage(submission, message);
+ 			messages.push(message);
+ 		}
+@@ -2230,12 +2259,28 @@
+ 		images: ImageContent[] | undefined,
+ 		source: InputSource,
+ 		streamingBehavior?: "steer" | "followUp",
++		submission?: FollowUpSubmission,
+ 	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
+ 		if (!this._extensionRunner.hasHandlers("input")) {
+ 			return { text, images };
+ 		}
+ 
+-		const inputResult = await this._extensionRunner.emitInput(text, images, source, streamingBehavior);
++		// Keep the paired runner's private hook out of its public signature.
++		const emitInput = this._extensionRunner.emitInput as (
++			...args: [...Parameters<ExtensionRunner["emitInput"]>, checkAllegraQueueInput?: (intercepted: boolean) => void]
++		) => ReturnType<ExtensionRunner["emitInput"]>;
++		const inputResult = await emitInput.call(
++			this._extensionRunner,
++			text,
++			images,
++			source,
++			streamingBehavior,
++			submission?.allegraObserver &&
++				((intercepted) => {
++					if (intercepted) this._notifyAllegraQueueObserver(submission, "unknown");
++					else this._checkAllegraQueueInput(submission, text, images);
++				}),
++		);
+ 		if (inputResult.action === "handled") {
+ 			return undefined;
+ 		}
+@@ -2329,7 +2374,7 @@
+ 		this._promptPreflightCount++;
+ 		let prepared: { text: string; images: ImageContent[] | undefined } | undefined;
+ 		try {
+-			prepared = await this._preparePrompt(text, options);
++			prepared = await this._preparePrompt(text, options, submission);
+ 			if (!prepared) {
+ 				this._notifyFollowUpSubmission(submission, { kind: "unknown" });
+ 				return;
+@@ -2365,6 +2410,7 @@
+ 	private async _preparePrompt(
+ 		text: string,
+ 		options?: PromptOptions,
++		submission?: FollowUpSubmission,
+ 	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
+ 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
+ 		const preflightResult = options?.preflightResult;
+@@ -2375,18 +2421,22 @@
+ 			options?.images,
+ 			options?.source ?? "interactive",
+ 			this.isStreaming ? options?.streamingBehavior : undefined,
++			submission,
+ 		);
+ 		if (!processedInput) {
+ 			preflightResult?.("handled");
+ 			return undefined;
+ 		}
+ 		const { text: currentText, images: currentImages } = processedInput;
++		this._checkAllegraQueueInput(submission, currentText, currentImages);
+ 
+ 		// Expand skill commands (/skill:name args) and prompt templates (/template args)
+ 		let expandedText = currentText;
+ 		if (expandPromptTemplates) {
+ 			expandedText = this._expandSkillCommand(expandedText);
++			this._checkAllegraQueueInput(submission, expandedText, currentImages);
+ 			expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
++			this._checkAllegraQueueInput(submission, expandedText, currentImages);
+ 		}
+ 
+ 		return { text: expandedText, images: currentImages };
+@@ -2588,26 +2638,39 @@
+ 			this.agent.followUp(message);
+ 			return;
+ 		}
+-		tracked.detachFromQueue = this.agent.followUp(message, (kind) => {
+-			tracked.detachFromQueue = undefined;
+-			this._notifyFollowUpSubmission(tracked, { kind });
+-		});
++		// Private capture runs at the native exit; the shared status callback is still asynchronous.
++		const followUp = this.agent.followUp as (
++			message: AgentMessage,
++			onExit: (exit: QueueExit) => void,
++			recordExit?: (exit: QueueExit) => void,
++		) => () => QueueExit | undefined;
++		tracked.detachFromQueue = followUp.call(
++			this.agent,
++			message,
++			(kind) => {
++				tracked.detachFromQueue = undefined;
++				this._notifyFollowUpSubmission(tracked, { kind });
++			},
++			tracked.allegraObserver && ((kind) => this._reportAllegraQueueEvidence(tracked, { kind })),
++		);
+ 		this._notifyFollowUpSubmission(tracked, { kind: "queued" });
+ 	}
+ 
+ 	/** Replace a queued user message's images in place with normalized ones, appending hints to its text. */
+-	private async _normalizeQueuedMessageImages(message: UserMessage): Promise<void> {
++	private async _normalizeQueuedMessageImages(message: UserMessage, submission?: FollowUpSubmission): Promise<void> {
+ 		if (typeof message.content === "string") return;
+ 		const [first, ...rest] = message.content;
+ 		if (first?.type !== "text") return;
+ 		const images = rest.filter((block): block is ImageContent => block.type === "image");
+ 		const normalized = await this._normalizePromptImages(images);
++		this._checkAllegraQueuePayload(submission, message.role === "user" ? message.content : undefined);
+ 		const text = normalized.hints.length > 0 ? `${first.text}\n\n${normalized.hints.join("\n")}` : first.text;
+ 		message.content = [
+ 			{ type: "text", text },
+ 			...rest.filter((block) => block.type !== "image"),
+ 			...normalized.images,
+ 		];
++		if (submission?.allegraObserver) submission.allegraObserver.expected = allegraQueuePayload(message.content);
+ 	}
+ 
+ 	/**
+@@ -2741,12 +2804,21 @@
+ 			images,
+ 			source: "extension",
+ 		};
+-		if (!options?.onSubmissionStatus) return this.prompt(text, promptOptions);
+-
+-		const submission: FollowUpSubmission = { phase: "preflight" };
+-		this._followUpSubmissions ??= new Map();
+-		this._followUpSubmissions.set(submission, options.onSubmissionStatus);
+-		if (options.deliverAs !== "followUp") {
++		const callback = options?.allegraQueueObserverV1;
++		const allegraObserver =
++			options?.deliverAs === "followUp" && typeof callback === "function"
++				? { notify: callback, expected: allegraQueuePayload([{ type: "text", text }, ...(images ?? [])]) }
++				: undefined;
++		const onSubmissionStatus = options?.onSubmissionStatus;
++		if (!onSubmissionStatus && !allegraObserver) return this.prompt(text, promptOptions);
++
++		const submission: FollowUpSubmission = { phase: "preflight", onSubmissionStatus, allegraObserver };
++		this._followUpSubmissions ??= new Set();
++		this._followUpSubmissions.add(submission);
++		if (allegraObserver && (this._allegraQueueDisposed || !allegraObserver.expected)) {
++			this._notifyAllegraQueueObserver(submission, "unknown");
++		}
++		if (options?.deliverAs !== "followUp") {
+ 			this._notifyFollowUpSubmission(submission, { kind: "rejected" });
+ 			throw new Error('onSubmissionStatus requires deliverAs: "followUp".');
+ 		}
+@@ -2768,9 +2840,10 @@
+ 		submission: FollowUpSubmission | undefined,
+ 		status: UserMessageSubmissionStatus,
+ 	): void {
+-		if (!submission) return;
+-		const observe = this._followUpSubmissions?.get(submission);
+-		if (!observe) return;
++		if (!submission || !this._followUpSubmissions?.has(submission)) return;
++		if (submission.allegraObserver && status.kind !== "selected" && status.kind !== "cleared") {
++			this._reportAllegraQueueEvidence(submission, status);
++		}
+ 		switch (status.kind) {
+ 			case "queued":
+ 				submission.phase = "queued";
+@@ -2780,20 +2853,108 @@
+ 				submission.phase = "in_run";
+ 				break;
+ 			default:
+-				this._followUpSubmissions?.delete(submission);
+-				if (submission.message) this._followUpSubmissionsByMessage?.delete(submission.message);
+-				submission.message = undefined;
+-				submission.detachFromQueue?.();
+-				submission.detachFromQueue = undefined;
++				this._forgetFollowUpSubmission(submission);
++		}
++		const observe = submission.onSubmissionStatus;
++		if (observe) {
++			// Run extension code outside the queue operation and never await it.
++			void Promise.resolve()
++				.then(() => observe(status))
++				.catch(() => {});
++		}
++	}
++
++	private _forgetFollowUpSubmission(submission: FollowUpSubmission): void {
++		if (!this._followUpSubmissions?.delete(submission)) return;
++		if (submission.message) this._followUpSubmissionsByMessage?.delete(submission.message);
++		submission.message = undefined;
++		submission.detachFromQueue?.();
++		submission.detachFromQueue = undefined;
++	}
++
++	private _checkAllegraQueueInput(
++		submission: FollowUpSubmission | undefined,
++		text: string,
++		images?: ImageContent[],
++	): void {
++		if (!submission?.allegraObserver) return;
++		try {
++			this._checkAllegraQueuePayload(submission, [{ type: "text", text }, ...(images ?? [])]);
++		} catch {
++			this._notifyAllegraQueueObserver(submission, "unknown");
++		}
++	}
++
++	private _checkAllegraQueuePayload(submission: FollowUpSubmission | undefined, content: unknown): boolean {
++		const expected = submission?.allegraObserver?.expected;
++		if (!submission?.allegraObserver) return false;
++		const actual = allegraQueuePayload(content);
++		if (
++			expected &&
++			actual &&
++			expected.length === actual.length &&
++			expected.every((part, i) => {
++				return part.length === actual[i].length && part.every((value, j) => value === actual[i][j]);
++			})
++		)
++			return true;
++		this._notifyAllegraQueueObserver(submission, "unknown");
++		return false;
++	}
++
++	private _reportAllegraQueueEvidence(submission: FollowUpSubmission, status: UserMessageSubmissionStatus): void {
++		if (status.kind === "unknown" || status.kind === "rejected") {
++			this._notifyAllegraQueueObserver(submission, status.kind);
++			return;
++		}
++		try {
++			const message = submission.message;
++			if (status.kind === "appended") {
++				const entry = this.sessionManager.getEntry(status.entryId);
++				if (entry?.type !== "message" || entry.id !== status.entryId || entry.message !== message) {
++					this._notifyAllegraQueueObserver(submission, "unknown");
++					return;
++				}
++			}
++			if (!this._checkAllegraQueuePayload(submission, message?.role === "user" ? message.content : undefined))
++				return;
++			switch (status.kind) {
++				case "appended":
++					this._notifyAllegraQueueObserver(submission, "saved", status.entryId);
++					break;
++				case "selected":
++					this._notifyAllegraQueueObserver(submission, "dequeued");
++					break;
++				case "cleared":
++					this._notifyAllegraQueueObserver(submission, "removed");
++					break;
++				default:
++					this._notifyAllegraQueueObserver(submission, status.kind);
++			}
++		} catch {
++			// A failed evidence lookup must not affect native dispatch.
++			this._notifyAllegraQueueObserver(submission, "unknown");
++		}
++	}
++
++	private _notifyAllegraQueueObserver(
++		submission: FollowUpSubmission | undefined,
++		state: AllegraQueueObservationState,
++		entryId?: string,
++	): void {
++		const notify = submission?.allegraObserver?.notify;
++		if (!submission || !notify) return;
++		if (state !== "queued" && state !== "dequeued" && state !== "picked_up") {
++			submission.allegraObserver = undefined;
++			if (!submission.onSubmissionStatus) this._forgetFollowUpSubmission(submission);
+ 		}
+-		// Run extension code outside the queue operation and never await it.
+ 		void Promise.resolve()
+-			.then(() => observe(status))
++			.then(() => notify(state, entryId))
+ 			.catch(() => {});
+ 	}
+ 
+ 	private _endFollowUpObservations(): void {
+-		for (const submission of this._followUpSubmissions?.keys() ?? []) {
++		for (const submission of this._followUpSubmissions ?? []) {
+ 			// Teardown can run after a native exit but before its asynchronous notification.
+ 			const exit = submission.detachFromQueue?.();
+ 			submission.detachFromQueue = undefined;
+--- a/packages/coding-agent/src/core/extensions/loader.ts
++++ b/packages/coding-agent/src/core/extensions/loader.ts
+@@ -407,6 +407,10 @@
+ 			runtime.sendMessage(message, options);
+ 		},
+ 
++		get allegraQueueObserverVersion() {
++			return 1 as const;
++		},
++
+ 		sendUserMessage(content, options): void {
+ 			assertActive();
+ 			runtime.sendUserMessage(content, options);
+--- a/packages/coding-agent/src/core/extensions/runner.ts
++++ b/packages/coding-agent/src/core/extensions/runner.ts
+@@ -1535,11 +1535,18 @@
+ 	}
+ 
+ 	/** Emit input event. Transforms chain, "handled" short-circuits. */
++	emitInput(
++		text: string,
++		images: ImageContent[] | undefined,
++		source: InputSource,
++		streamingBehavior?: "steer" | "followUp",
++	): Promise<InputEventResult>;
+ 	async emitInput(
+ 		text: string,
+ 		images: ImageContent[] | undefined,
+ 		source: InputSource,
+ 		streamingBehavior?: "steer" | "followUp",
++		checkAllegraQueueInput?: (intercepted: boolean) => void,
+ 	): Promise<InputEventResult> {
+ 		const ctx = this.createContext();
+ 		let currentText = text;
+@@ -1547,6 +1554,7 @@
+ 
+ 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "input")) {
+ 			for (const handler of handlers) {
++				let intercepted = false;
+ 				try {
+ 					const event: InputEvent = {
+ 						type: "input",
+@@ -1556,8 +1564,12 @@
+ 						streamingBehavior,
+ 					};
+ 					const result = (await handler(event, ctx)) as InputEventResult | undefined;
+-					if (result?.action === "handled") return result;
++					if (result?.action === "handled") {
++						intercepted = true;
++						return result;
++					}
+ 					if (result?.action === "transform") {
++						intercepted = true;
+ 						currentText = result.text;
+ 						currentImages = result.images ?? currentImages;
+ 					}
+@@ -1568,6 +1580,9 @@
+ 						error: err instanceof Error ? err.message : String(err),
+ 						stack: err instanceof Error ? err.stack : undefined,
+ 					});
++				} finally {
++					// Check before the next handler can restore the original content.
++					checkAllegraQueueInput?.(intercepted);
+ 				}
+ 			}
+ 		}
+--- a/packages/coding-agent/src/core/extensions/types.ts
++++ b/packages/coding-agent/src/core/extensions/types.ts
+@@ -1665,7 +1665,19 @@
+ 	| { kind: "queued" | "selected" | "picked_up" | "cleared" | "rejected" | "unknown" }
+ 	| { kind: "appended"; entryId: string };
+ 
++export type AllegraQueueObservationState =
++	| "queued"
++	| "dequeued"
++	| "picked_up"
++	| "saved"
++	| "removed"
++	| "rejected"
++	| "unknown";
++export type AllegraQueueObserver = (state: AllegraQueueObservationState, entryId?: string) => void;
++
+ export interface SendUserMessageOptions {
++	/** Private V1 observer of exact native evidence; ignored unless delivering as a follow-up. */
++	allegraQueueObserverV1?: AllegraQueueObserver;
+ 	deliverAs?: "steer" | "followUp";
+ 	expandPromptTemplates?: boolean;
+ 	/** Observe this submission without awaiting the callback. Requires `deliverAs: "followUp"`. */
+@@ -1828,6 +1840,7 @@
+ 	 * Set expandPromptTemplates to dispatch extension commands and expand skill commands and prompt templates.
+ 	 */
+ 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): void;
++	readonly allegraQueueObserverVersion?: 1;
+ 
+ 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
+ 	appendEntry<T = unknown>(customType: string, data?: T): void;

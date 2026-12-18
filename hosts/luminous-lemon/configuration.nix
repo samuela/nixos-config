@@ -1,5 +1,5 @@
 # Configuration for luminous-lemon (ThinkPad L13 Gen 1)
-{ config, lib, pkgs, ... }:
+{ config, pkgs, ... }:
 
 let
   # Last updated 2025-12-12
@@ -19,8 +19,8 @@ in
 
   networking.hostName = "luminous-lemon";
 
-  # No private-pi directory means ordinary Pi. Revisit the backport when upgrading Pi.
-  _module.args.homePiFromPin = lib.mkIf (builtins.pathExists ./private-pi) (nixpkgs:
+  # Require the complete Pi patch set on this host, including on a fresh checkout.
+  _module.args.homePiFromPin = nixpkgs:
     let
       piPkgs = import nixpkgs { system = "x86_64-linux"; config = { }; overlays = [ ]; };
       pi = piPkgs.pi-coding-agent;
@@ -33,9 +33,9 @@ in
     in
     assert pi.version == "1.10.0";
     pi.overrideAttrs (old: {
-      patches = (old.patches or [ ]) ++ [ observer ] ++ (import ./private-pi/patches.nix { inherit pi; });
+      patches = (old.patches or [ ]) ++ [ observer ] ++ (import ./pi/patches.nix { inherit pi; });
       patchFlags = [ "-p1" "--fuzz=0" ];
-    }));
+    });
 
   # 7.2.8 in the nixos-26.05 pin; includes the DSA-6528-1 kernel fixes.
   boot.kernelPackages = pkgs.linuxPackages_7_2;

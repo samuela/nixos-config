@@ -1,0 +1,143 @@
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -63,6 +63,7 @@
+ import { processImage } from "../utils/image-process.ts";
+ import { sleep } from "../utils/sleep.ts";
+ import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
++import { getAllegraReloadOrigin } from "./allegra-reload-origin.ts";
+ import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
+ import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
+ import { generateBugReportSummary } from "./bug-report.ts";
+@@ -4228,8 +4229,9 @@
+ 		}
+ 
+ 		const oldRunner = this._extensionRunner;
++		const allegraReloadOrigin = getAllegraReloadOrigin(options);
+ 		const previousFlagValues = oldRunner.getFlagValues();
+-		await emitSessionShutdownEvent(oldRunner, { type: "session_shutdown", reason: "reload" });
++		await emitSessionShutdownEvent(oldRunner, { type: "session_shutdown", reason: "reload", allegraReloadOrigin });
+ 		oldRunner.invalidate();
+ 		this._endFollowUpObservations();
+ 		const getDefaultTools = () =>
+@@ -4258,7 +4260,7 @@
+ 
+ 		if (this._extensionsBound) {
+ 			await options?.beforeSessionStart?.();
+-			await this._extensionRunner.emit({ type: "session_start", reason: "reload" });
++			await this._extensionRunner.emit({ type: "session_start", reason: "reload", allegraReloadOrigin });
+ 			this._extensionRunner.reportUnhandledMcpServers();
+ 			await this.extendResourcesFromExtensions("reload");
+ 		}
+--- /dev/null
++++ b/packages/coding-agent/src/core/allegra-reload-origin.ts
+@@ -0,0 +1,19 @@
++import type { AllegraReloadOrigin } from "./extensions/types.ts";
++
++// Only options created by the TUI are tagged; never probe SDK callers' options.
++const reloadOrigins = new WeakMap<object, AllegraReloadOrigin>();
++
++export function createAllegraReloadOptions(
++	beforeSessionStart: () => void,
++	origin: AllegraReloadOrigin,
++): { beforeSessionStart: () => void } {
++	const options = { beforeSessionStart };
++	if (origin === "editor_reload" || origin === "extension_context" || origin === "mcp_setup_ui") {
++		reloadOrigins.set(options, origin);
++	}
++	return options;
++}
++
++export function getAllegraReloadOrigin(options?: object): AllegraReloadOrigin {
++	return options === undefined ? "unknown" : (reloadOrigins.get(options) ?? "unknown");
++}
+--- a/packages/coding-agent/src/core/extensions/types.ts
++++ b/packages/coding-agent/src/core/extensions/types.ts
+@@ -797,11 +797,16 @@
+ // Session Events
+ // ============================================================================
+ 
++/** Immediate native reload entry point, not the identity or intent of its caller. */
++export type AllegraReloadOrigin = "editor_reload" | "extension_context" | "mcp_setup_ui" | "unknown";
++
+ /** Fired when a session is started, loaded, or reloaded */
+ export interface SessionStartEvent {
+ 	type: "session_start";
+ 	/** Why this session start happened. */
+ 	reason: "startup" | "reload" | "new" | "resume" | "fork";
++	/** Present only for native reload events on supporting builds. */
++	readonly allegraReloadOrigin?: AllegraReloadOrigin;
+ 	/** Previously active session file. Present for "new", "resume", and "fork". */
+ 	previousSessionFile?: string;
+ }
+@@ -870,6 +875,8 @@
+ export interface SessionShutdownEvent {
+ 	type: "session_shutdown";
+ 	reason: "quit" | "reload" | "new" | "resume" | "fork";
++	/** Present only for native reload events on supporting builds. */
++	readonly allegraReloadOrigin?: AllegraReloadOrigin;
+ 	/** Destination session file when shutting down due to session replacement. */
+ 	targetSessionFile?: string;
+ }
+--- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+@@ -76,6 +76,7 @@
+ } from "../../core/agent-session.ts";
+ import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
+ import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
++import { createAllegraReloadOptions } from "../../core/allegra-reload-origin.ts";
+ import {
+ 	CACHE_TTL_MS,
+ 	type CacheMiss,
+@@ -100,6 +101,7 @@
+ 	UserBashEventResult,
+ 	WorkingIndicatorOptions,
+ } from "../../core/extensions/index.ts";
++import type { AllegraReloadOrigin } from "../../core/extensions/types.ts";
+ import { FooterDataProvider, type ReadonlyFooterDataProvider } from "../../core/footer-data-provider.ts";
+ import { configureHttpDispatcher, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
+ import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
+@@ -2249,7 +2251,7 @@
+ 					return this.handleResumeSession(sessionPath, options);
+ 				},
+ 				reload: async () => {
+-					await this.handleReloadCommand();
++					await this.handleReloadCommand("extension_context");
+ 				},
+ 			},
+ 			shutdownHandler: () => {
+@@ -3559,7 +3561,7 @@
+ 			}
+ 			if (text === "/reload") {
+ 				this.editor.setText("");
+-				await this.handleReloadCommand();
++				await this.handleReloadCommand("editor_reload");
+ 				return;
+ 			}
+ 			if (text === "/debug") {
+@@ -6772,7 +6774,7 @@
+ 						return;
+ 					}
+ 					// The MCP extension reads mcp.json when the session starts.
+-					void this.handleReloadCommand();
++					void this.handleReloadCommand("mcp_setup_ui");
+ 				},
+ 				() => {
+ 					done();
+@@ -6787,7 +6789,7 @@
+ 	// Command handlers
+ 	// =========================================================================
+ 
+-	private async handleReloadCommand(): Promise<void> {
++	private async handleReloadCommand(origin: AllegraReloadOrigin): Promise<void> {
+ 		if (this.session.isStreaming) {
+ 			this.showWarning("Wait for the current response to finish before reloading.");
+ 			return;
+@@ -6840,7 +6842,7 @@
+ 		};
+ 
+ 		try {
+-			await this.session.reload({ beforeSessionStart: restoreChatBeforeSessionStart });
++			await this.session.reload(createAllegraReloadOptions(restoreChatBeforeSessionStart, origin));
+ 			restoreChatBeforeSessionStart();
+ 			this.keybindings.reload();
+ 			const activeHeader = this.customHeader ?? this.builtInHeader;
