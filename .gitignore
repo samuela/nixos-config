@@ -1,6 +1,9 @@
 # Secrets and sensitive artifacts
 secrets/
 
+# Local-only Pi package sources for luminous-lemon.
+/hosts/luminous-lemon/private-pi/
+
 # Noctalia runtime state (auto-generated, overwritten on every restart)
 .config/noctalia/settings.toml
 

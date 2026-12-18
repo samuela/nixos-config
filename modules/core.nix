@@ -1,6 +1,6 @@
 # Shared core configuration for all hosts.
 # Host-specific configuration should import this module.
-{ config, pkgs, ... }:
+{ config, lib, pkgs, homePiFromPin, ... }:
 
 let
   # Require hybrid post-quantum key exchange in native OpenSSH, in both directions.
@@ -165,6 +165,7 @@ in
 {
   _module.args.openclaw-pkgs = openclaw-pkgs;
   _module.args.unstablePkgs = unstable-pkgs;
+  _module.args.homePiFromPin = lib.mkDefault (_: pi-pkgs.pi-coding-agent);
 
   imports = [
     (import "${home-manager}/nixos")
@@ -529,7 +530,7 @@ in
         unstable-pkgs.hunk
         gurk-rs
         unstable-pkgs.mkchromecast
-        pi-pkgs.pi-coding-agent
+        (homePiFromPin pi-nixpkgs-src)
         unstable-pkgs.vastai
         unstable-pkgs.vscode
         # unstable-pkgs.crush # https://github.com/NixOS/nixpkgs/issues/470068
