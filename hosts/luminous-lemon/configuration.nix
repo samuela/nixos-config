@@ -19,7 +19,7 @@ in
 
   networking.hostName = "luminous-lemon";
 
-  # Require the complete Pi patch set on this host, including on a fresh checkout.
+  # Backport the extension APIs on this host only. Recheck the stack on Pi upgrades.
   _module.args.homePiFromPin = nixpkgs:
     let
       piPkgs = import nixpkgs { system = "x86_64-linux"; config = { }; overlays = [ ]; };
@@ -30,10 +30,22 @@ in
         url = "https://github.com/earendil-works/pi/commit/f386fcacb4a15b02ff41e8251052bce632453bed.patch";
         hash = "sha256-h1Et6sMluLPo6ogAJv9jHWGxHO99rL9xJR4GU87SR7Y=";
       };
+      # The closed draft predates these two follow-up commits on the fork.
+      provenance = piPkgs.fetchpatch2 {
+        name = "pi-submission-provenance.patch";
+        url = "https://github.com/samuela/pi/commit/4831d3fd4d93ea765151c6d8f5aa253fa66bbb84.patch";
+        hash = "sha256-gQRS5xLzeFAiijBO8fQ5ob7olmyuJsDcZWlAu/MppE0=";
+      };
+      reloadOrigin = piPkgs.fetchpatch2 {
+        name = "pi-reload-origin.patch";
+        url = "https://github.com/samuela/pi/commit/8868461df022a98661a6586e823ffa5d6227c881.patch";
+        hash = "sha256-77BCn1sgOcP6CjZuVBj1DpeO/3ejwPhUuDamko1Q0bU=";
+      };
     in
     assert pi.version == "1.10.0";
+    assert pi.drvPath == "/nix/store/9l1d6s7mshmdyqkchal8y69dhjbafjj7-pi-coding-agent-1.10.0.drv";
     pi.overrideAttrs (old: {
-      patches = (old.patches or [ ]) ++ [ observer ] ++ (import ./pi/patches.nix { inherit pi; });
+      patches = (old.patches or [ ]) ++ [ observer provenance reloadOrigin ];
       patchFlags = [ "-p1" "--fuzz=0" ];
     });
 

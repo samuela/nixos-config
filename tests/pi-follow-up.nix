@@ -13,13 +13,21 @@ let
     builtins.head matches;
   patched = homePi "luminous-lemon";
   stock = homePi "tropical-turnip";
-  patchNames = pi: map (patch: patch.name or (baseNameOf patch)) (pi.patches or [ ]);
+  basePatches = stock.patches or [ ];
+  backports = (import (nixpkgs + "/lib")).drop (builtins.length basePatches) patched.patches;
+  pinned = patch:
+    builtins.isAttrs patch && patch.outputHashMode == "flat"
+    && builtins.match "sha256-[A-Za-z0-9+/]{43}=" patch.outputHash != null
+    && builtins.match "https://github[.]com/(earendil-works|samuela)/pi/commit/[0-9a-f]{40}[.]patch" patch.url != null;
 in
 assert patched.version == stock.version;
 assert patched.drvPath != stock.drvPath;
-assert patchNames patched == patchNames stock ++ [
+assert patched.patchFlags == [ "-p1" "--fuzz=0" ];
+assert patched.patches == basePatches ++ backports;
+assert builtins.all pinned backports;
+assert map (p: p.name) backports == [
   "pi-follow-up-status.patch"
-  "allegra-queue-v1-compat.patch"
-  "allegra-reload-provenance.patch"
+  "pi-submission-provenance.patch"
+  "pi-reload-origin.patch"
 ];
 patched
