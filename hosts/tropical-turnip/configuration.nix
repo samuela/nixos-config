@@ -16,6 +16,7 @@ let
       lean ? pkgs.lean4,
       strip ? true,
       makeWrapperArgs ? [ ],
+      linkArgs ? [ ],
     }:
     content:
     let
@@ -38,6 +39,7 @@ let
 
         lean_exe «${exeName}» where
           root := `Main
+          moreLinkArgs := #${builtins.toJSON linkArgs}
         EOF
 
         ${pkgs.lib.getExe' lean "lake"} build ${pkgs.lib.escapeShellArg exeName}
@@ -445,6 +447,40 @@ in
       RestartSec = 5;
       StandardOutput = "journal";
       StandardError = "journal";
+    };
+  };
+
+  # WebMIDI bypasses Wayland seat input, so playing doesn't reset swayidle.
+  systemd.user.services.midi-idle = {
+    description = "Inhibit Niri idle while playing the P-Series";
+    after = [ "graphical-session.target" ];
+    partOf = [ "graphical-session.target" ];
+    wantedBy = [ "graphical-session.target" ];
+    unitConfig.ConditionEnvironment = "NIRI_SOCKET";
+    serviceConfig = {
+      ExecStart =
+        let
+          bindings =
+            pkgs.runCommandCC "midi-idle-bindings.o"
+              {
+                buildInputs = [
+                  pkgs.alsa-lib
+                  pkgs.systemd
+                ];
+              }
+              ''
+                $CC -Wall -Werror -I${pkgs.lean4}/include -c ${./midi-idle-ffi.c} -o "$out"
+              '';
+        in
+        writeLean "midi-idle" {
+          linkArgs = [
+            "${bindings}"
+            "${lib.getLib pkgs.alsa-lib}/lib/libasound.so.2"
+            "${pkgs.systemd}/lib/libsystemd.so.0"
+          ];
+        } ./midi-idle.lean;
+      Restart = "on-failure";
+      RestartSec = 5;
     };
   };
 
